@@ -7,6 +7,7 @@ import pytest
 import torch
 from safetensors.torch import safe_open, save_file
 
+from vllm.model_executor import utils
 from vllm.model_executor.kernels.linear.mixed_precision.MPLinearKernel import (
     MPLinearKernel,
 )
@@ -523,6 +524,127 @@ def test_copy_weight_prefault_maps_the_mmap_view(
         assert mapped_bytes() < src.nbytes
         copy_weight_(torch.empty_like(src, device="meta"), src)
         assert mapped_bytes() >= src.nbytes
+
+
+@pytest.fixture
+def stage_calls(monkeypatch: pytest.MonkeyPatch) -> list[torch.Tensor]:
+    """Record the sources `copy_weight_` stages on the host."""
+    calls: list[torch.Tensor] = []
+    stage = utils._stage_on_host
+
+    def spy(src: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        calls.append(src)
+        return stage(src, dtype)
+
+    monkeypatch.setattr(utils, "_stage_on_host", spy)
+    return calls
+
+
+@pytest.mark.parametrize(
+    "src,dtype",
+    [
+        (torch.randint(0, 256, (64, 256), dtype=torch.uint8).narrow(1, 64, 128), None),
+        (torch.randn(64, 256).to(torch.bfloat16).narrow(1, 0, 128), None),
+        (torch.randn(64, 256).to(torch.bfloat16), torch.float32),
+        (torch.randn(64, 256).narrow(1, 128, 128) * 300, E4M3),
+        (torch.randn(4, 64, 32).transpose(1, 2), None),
+    ],
+    ids=["u8_dim1_narrow", "bf16_dim1_narrow", "bf16_to_fp32", "fp32_to_e4m3", "3d_t"],
+)
+def test_stage_on_host_matches_copy(src: torch.Tensor, dtype) -> None:
+    """The staged tensor is contiguous and holds what `copy_` would write."""
+    dtype = dtype or src.dtype
+    torch_threads = torch.get_num_threads()
+    staged = utils._stage_on_host(src, dtype)
+    assert torch.get_num_threads() == torch_threads
+    assert staged.is_contiguous() and staged.dtype == dtype
+    expected = torch.empty(src.shape, dtype=dtype).copy_(src)
+    assert torch.equal(staged.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["ok", "raises"])
+def test_stage_on_host_uses_one_thread_and_restores(
+    monkeypatch: pytest.MonkeyPatch, fail: bool
+) -> None:
+    """Staging drops the intra-op pool to one thread and always restores it."""
+    torch_threads = torch.get_num_threads()
+    torch.set_num_threads(4)
+    seen: list[int] = []
+    empty = torch.empty
+
+    def recording_empty(*args, **kwargs):
+        seen.append(torch.get_num_threads())
+        if fail:
+            raise RuntimeError("boom")
+        return empty(*args, **kwargs)
+
+    monkeypatch.setattr(utils.torch, "empty", recording_empty)
+    try:
+        if fail:
+            with pytest.raises(RuntimeError, match="boom"):
+                utils._stage_on_host(torch.ones(8, 8)[:, :4], torch.float32)
+        else:
+            utils._stage_on_host(torch.ones(8, 8)[:, :4], torch.float32)
+        assert seen == [1]
+        assert torch.get_num_threads() == 4
+    finally:
+        torch.set_num_threads(torch_threads)
+
+
+@pytest.mark.parametrize("device", ["cpu", "meta"])
+def test_copy_weight_does_not_stage_host_or_meta_copies(
+    stage_calls: list[torch.Tensor], device: str
+) -> None:
+    """Only copies off the host are staged; host copies keep plain `copy_`."""
+    src = torch.randn(64, 256).narrow(1, 0, 128)
+    dst = torch.empty(src.shape, device=device)
+    copy_weight_(dst, src)
+    assert not stage_calls
+    if device == "cpu":
+        assert torch.equal(dst, src)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+@pytest.mark.parametrize(
+    "src,dst_dtype,staged",
+    [
+        (
+            torch.randint(0, 256, (2048, 256), dtype=torch.uint8).narrow(1, 128, 128),
+            torch.uint8,
+            True,
+        ),
+        (torch.randn(512, 64).narrow(1, 0, 32), E4M3, True),
+        (torch.randn(256, 512).to(torch.bfloat16), torch.float32, True),
+        (torch.randn(256, 512), torch.float32, False),
+        (torch.randn(4096, 2048).narrow(1, 0, 1025), torch.float32, False),
+        (
+            torch.randint(0, 256, (64, 64), dtype=torch.uint8).view(E8M0)[:, :32],
+            torch.uint8,
+            True,
+        ),
+    ],
+    ids=[
+        "u8_slice",
+        "fp32_slice_to_e4m3",
+        "bf16_to_fp32",
+        "contiguous",
+        "large",
+        "e8m0_bytes",
+    ],
+)
+def test_copy_weight_stages_small_device_copies(
+    stage_calls: list[torch.Tensor], src: torch.Tensor, dst_dtype, staged: bool
+) -> None:
+    """Small strided or converting host-to-device copies are staged on one
+    thread and land the same values as a plain `copy_`."""
+    dst = torch.empty(src.shape, dtype=dst_dtype, device="cuda")
+    copy_weight_(dst, src)
+    assert len(stage_calls) == int(staged)
+    expected = torch.empty(src.shape, dtype=dst_dtype, device="cuda")
+    if src.dtype == E8M0:
+        src = src.view(torch.uint8)
+    expected.copy_(src)
+    assert torch.equal(dst.view(torch.uint8), expected.view(torch.uint8))
 
 
 @pytest.mark.parametrize(

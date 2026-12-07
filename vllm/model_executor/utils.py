@@ -80,6 +80,30 @@ _BYTE_CONTAINERS = frozenset(
     {torch.uint8, torch.int8, torch.float8_e8m0fnu, torch.float4_e2m1fn_x2}
 )
 
+# Largest host staging copy that `copy_weight_` runs on one thread.
+_SERIAL_STAGING_MAX_BYTES = 16 << 20
+
+
+def _stage_on_host(src: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Contiguous `dtype` copy of the CPU tensor `src`, made on one thread.
+
+    Workers load weights with many intra-op threads (the usable CPUs split
+    across the local workers). For the small strided slices that TP-sharded
+    per-expert weights produce, the OpenMP fork/join of each parallel copy
+    costs far more than the copy itself, and on a busy host each region waits
+    for every pool thread to be scheduled: milliseconds for a 256 KiB slice
+    instead of tens of microseconds.
+    """
+    num_threads = torch.get_num_threads()
+    if num_threads > 1:
+        torch.set_num_threads(1)
+    try:
+        staged = torch.empty(src.shape, dtype=dtype, device="cpu")
+        return staged.copy_(src)
+    finally:
+        if num_threads > 1:
+            torch.set_num_threads(num_threads)
+
 
 def copy_weight_(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
     """`dst.copy_(src)` for weight loaders.
@@ -97,6 +121,11 @@ def copy_weight_(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
     PyTorch already stages non-contiguous and dtype-converting copies through
     a CPU temporary. Sources with at most one element are skipped: they count
     as contiguous with any stride, which `view(torch.uint8)` rejects.
+
+    Off the CPU, a source that needs that staging (a strided TP slice, a dtype
+    conversion) is staged here instead, on one thread, when the staged tensor
+    is at most `_SERIAL_STAGING_MAX_BYTES` (see `_stage_on_host`). PyTorch
+    converts CPU-to-device copies on the CPU too, so the values are the same.
     """
     if (
         src.dtype != dst.dtype
@@ -104,6 +133,14 @@ def copy_weight_(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
         and dst.dtype in _BYTE_CONTAINERS
     ):
         src = src.view(dst.dtype)
+    if (
+        src.device.type == "cpu"
+        and dst.device.type not in ("cpu", "meta")
+        and src.numel() > 1
+        and (src.dtype != dst.dtype or not src.is_contiguous())
+        and src.numel() * dst.element_size() <= _SERIAL_STAGING_MAX_BYTES
+    ):
+        src = _stage_on_host(src, dst.dtype)
     if (
         src.device.type == "cpu"
         and src.dtype == dst.dtype
